@@ -23,7 +23,7 @@ from litedram.frontend.dma import *
 
 from liteeth.phy.rmii import LiteEthPHYRMII
 
-from migen.genlib.cdc import BusSynchronizer
+from migen.genlib.cdc import BusSynchronizer, MultiReg
 from migen.genlib.resetsync import AsyncResetSynchronizer
 
 from litex.soc.cores.video import VideoS7HDMIPHY
@@ -72,8 +72,10 @@ class _CRG(Module, AutoCSR):
             assert(false)
         self.cd_cpu.clk = clk_cpu
         rst_cpu_n = platform.request("rstq_3v3_n")
-        self.comb += self.cd_cpu.rst.eq(~rst_cpu_n)
-        platform.add_platform_command("create_clock -name cpu_clk -period 25.0 -waveform {{0.0 12.5}} [get_ports aux_cpuclk_3v3]") # fixme: pretend it's 40 MHz for now
+        # cd_cpu.rst is generated below, once the sys domain exists
+        # Quadras with a PDS run the '040 bus (BCLK, buffered as AUX.CPUCLK) at 25 or 33 MHz:
+        # constrain at 33 MHz, which also covers 25 MHz (see quadra_fpga_pds040_timings.xdc)
+        platform.add_platform_command("create_clock -name cpu_clk -period 30.0 -waveform {{0.0 15.0}} [get_ports aux_cpuclk_3v3]")
         
         #led = platform.request("user_led", 0)
         #self.comb += [ led.eq(~rst_cpu_n) ]
@@ -95,6 +97,30 @@ class _CRG(Module, AutoCSR):
         num_clk = num_clk + 1
             
         self.comb += pll.reset.eq(~rst_cpu_n) # | ~por_done 
+
+        # CPU-side reset: /RESET, but also held as long as the sys domain is in reset, plus
+        # some CPU clocks. The sys domain is reset through the MMCM, whose clocks stop while
+        # it's in reset: sys registers (e.g. the sys side of the async FIFOs of the bus
+        # bridge) are frozen, not cleared, until the MMCM restarts and locks, well after
+        # /RESET is released. If the CPU side left reset first, it would see the stale
+        # sys-side FIFO pointers and the FIFOs would stay out of step (warm reboot: stale
+        # read answers, hangs). This also synchronizes the release of /RESET.
+        self.clock_domains.cd_cpu_rstgen = ClockDomain(reset_less=True)
+        self.comb += self.cd_cpu_rstgen.clk.eq(clk_cpu)
+        cpu_rst_req = Signal(reset=1)
+        self.specials += MultiReg(~rst_cpu_n | self.cd_sys.rst, cpu_rst_req, odomain="cpu_rstgen", n=2, reset=1)
+        cpu_rst_ctr = Signal(4, reset=15)
+        cpu_rst = Signal(reset=1)
+        self.sync.cpu_rstgen += [
+            If(cpu_rst_req,
+               cpu_rst_ctr.eq(15),
+            ).Elif(cpu_rst_ctr != 0,
+               cpu_rst_ctr.eq(cpu_rst_ctr - 1),
+            ),
+            cpu_rst.eq(cpu_rst_req | (cpu_rst_ctr != 0)),
+        ]
+        self.comb += self.cd_cpu.rst.eq(cpu_rst)
+
         platform.add_false_path_constraints(clk48, self.cd_cpu.clk) # FIXME?
         platform.add_false_path_constraints(self.cd_cpu.clk, clk48) # FIXME?
         #platform.add_false_path_constraints(self.cd_sys.clk, self.cd_cpu.clk)
@@ -144,10 +170,12 @@ class _CRG(Module, AutoCSR):
             
         
 class QuadraFPGA(MacPeriphSoC):
-    def __init__(self, variant, version, sys_clk_freq, config_flash, goblin, goblin_res, use_goblin_alt, **kwargs):
+    def __init__(self, variant, version, sys_clk_freq, config_flash, goblin, goblin_res, use_goblin_alt, sdcard=False, **kwargs):
         print(f"Building QuadraFPGA for board version {version}")
     
         self.platform = platform = ztex213_pds040.Platform(variant = variant, version = version)
+        if (sdcard):
+            platform.add_extension(ztex213_pds040._pds040_sdcard_v1_0)
 
         hdmi = True
         
@@ -166,7 +194,7 @@ class QuadraFPGA(MacPeriphSoC):
         self.submodules.crg = _CRG(platform=platform, version=version, sys_clk_freq=sys_clk_freq, goblin=goblin, pix_clk=litex.soc.cores.video.video_timings[goblin_res]["pix_clk"])
 
         ## add our custom timings after the clocks have been defined
-        xdc_timings_filename = None
+        xdc_timings_filename = "quadra_fpga_pds040_timings.xdc"
 
         if (xdc_timings_filename != None):
             xdc_timings_file = open(xdc_timings_filename)
@@ -180,10 +208,17 @@ class QuadraFPGA(MacPeriphSoC):
 
         MacPeriphSoC.mac_add_declrom(self, version = version, flash = False, config_flash = config_flash)
         
+        # CSR locations are only allocated at finalize (first free slot), so other
+        # CSR modules (e.g. --sdcard's sdblock2mem/sdcore/...) would push the SDRAM ones
+        # around: pin them where they always were.
+        sdram_dfii_base = 0xf0a02800
+        ddrphy_base = 0xf0a01800
+        self.csr.add("ddrphy", n=(ddrphy_base - self.mem_map["csr"]) // self.csr.paging)
+        self.csr.add("sdram", n=(sdram_dfii_base - self.mem_map["csr"]) // self.csr.paging)
         MacPeriphSoC.mac_add_sdram(self,
                                    hwinit = False,
-                                   sdram_dfii_base = 0xf0a02800,
-                                   ddrphy_base = 0xf0a01800,
+                                   sdram_dfii_base = sdram_dfii_base,
+                                   ddrphy_base = ddrphy_base,
                                    version = version) # FIXME: can we get the appropriate value here ??? or are they only available after finalize ???
         
         if (goblin):
@@ -223,13 +258,11 @@ class QuadraFPGA(MacPeriphSoC):
         audio_irq = Signal(reset = 1) # active low
         self.comb += irq_line.eq(fb_irq & audio_irq) # active low, enable if one is lows
             
+        # all accesses (reads and writes, single and line) go in order through the
+        # request/data FIFOs of the bridge (which do the CDC) to this sys-domain master
+        # and to a sys-domain 128-bit DRAM port (lines)
         wishbone_master_sys = wishbone.Interface(data_width=self.bus.data_width)
-        self.submodules.wishbone_master_pds040 = WishboneDomainCrossingMaster(platform=self.platform, slave=wishbone_master_sys, cd_master="cpu", cd_slave="sys")
         self.bus.add_master(name="PDS040BridgeToWishbone", master=wishbone_master_sys)
-        
-        wishbone_writemaster_sys = wishbone.Interface(data_width=self.bus.data_width)
-        #self.submodules.wishbone_writemaster_pds040 = WishboneDomainCrossingMaster(platform=self.platform, slave=wishbone_writemaster_sys, cd_master="cpu", cd_slave="sys")
-        self.bus.add_master(name="PDS040BridgeToWishbone_Write", master=wishbone_writemaster_sys)
 
         if (False):
             wb_forziscreen = wishbone.Interface(data_width=self.bus.data_width)
@@ -243,15 +276,19 @@ class QuadraFPGA(MacPeriphSoC):
         print(f"Adding the PDS040 bridge")
         import mc68040_fsm
         self.submodules.mc68040busbridge = mc68040_fsm.MC68040_FSM(soc=self,
-                                                                        wb_read=self.wishbone_master_pds040,
-                                                                        #wb_write=self.wishbone_writemaster_pds040,
-                                                                        wb_write=wishbone_writemaster_sys,
-                                                                        dram_native_r=self.sdram.crossbar.get_port(mode="read", data_width=128, clock_domain="cpu"),
-                                                                        dram_native_w=self.sdram.crossbar.get_port(mode="write", data_width=128, clock_domain="cpu"),
+                                                                        wb=wishbone_master_sys,
+                                                                        dram_native=self.sdram.crossbar.get_port(mode="both", data_width=128, clock_domain="sys", convert_in_sys=True),
                                                                         cd_cpu="cpu",
-                                                                        trace_inst_fifo=self.ziscreen_fifo)
+                                                                        trace_inst_fifo=self.ziscreen_fifo,
+                                                                        use_leds=not sdcard) # the busy LED is on the PMod
         if (goblin):
             MacPeriphSoC.mac_add_goblin(self, use_goblin_alt = use_goblin_alt, hdmi = hdmi, goblin_res = goblin_res, goblin_irq = fb_irq, audio_irq = audio_irq)
+
+        if (sdcard): # Digilent PmodMicroSD on J3, same controller as the NuBusFPGA's on-board slot
+            self.add_sdcard()
+            # dedicated staging buffer for the SD DMAs
+            # (DeclROM: SDCARD_BUF_OFFSET/SDCARD_BUF_DMA_ADDR/SDCARD_BUF_SIZE in NuBusFPGASDCardDrvr.h)
+            self.add_ram("sd_buf", origin=self.mem_map["sd_buf"], size=2**14, mode="rw")
 
         if (False):
             wb_forzscreen = wishbone.Interface(data_width=self.bus.data_width)
@@ -270,6 +307,7 @@ def main():
     parser.add_argument("--goblin", action="store_true", help="add a goblin framebuffer")
     parser.add_argument("--goblin-res", default="1920x1080@60Hz", help="Specify the goblin resolution")
     parser.add_argument("--goblin-alt", action="store_true", help="Use alternate HDMI Phy with Audio support (requires Full HD resolution)")
+    parser.add_argument("--sdcard", action="store_true", help="PMod (J3): Digilent PmodMicroSD, with the DeclROM's SD card driver (replaces the busy LED)")
     builder_args(parser)
     vivado_build_args(parser)
     args = parser.parse_args()
@@ -285,6 +323,8 @@ def main():
         f.write("TARGET=QUADRAFPGA\n")
         f.write("FEATURES+= -DQUADRAFPGA")
         # f.write(" -DENABLE_RAMDSK") # only NuBusFPGA for now
+        if (args.sdcard):
+            f.write(" -DENABLE_SDCARD")
         if (args.goblin_alt):
             f.write(" -DENABLE_HDMIAUDIO") # no audio in litex-style not-hdmi phy
         else:
@@ -309,7 +349,8 @@ def main():
                      config_flash=args.config_flash,
                      goblin=args.goblin,
                      goblin_res=args.goblin_res,
-                     use_goblin_alt=args.goblin_alt)
+                     use_goblin_alt=args.goblin_alt,
+                     sdcard=args.sdcard)
 
     version_for_filename = args.version.replace(".", "_")
 
