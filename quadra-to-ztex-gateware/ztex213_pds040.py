@@ -18,6 +18,7 @@ from litex.build.xilinx import XilinxPlatform
 from litex.build.openocd import OpenOCD
 
 from VintageBusFPGA_Common.ztex_21x_common import ZTexPlatform
+from VintageBusFPGA_Common.pmods import sdcard_pmod_io
 
 # IOs ----------------------------------------------------------------------------------------------
 
@@ -78,8 +79,15 @@ _pds040_pds040_v1_0 = [
 ]
 
 # Connectors ---------------------------------------------------------------------------------------
+# Digilent PmodMicroSD on J3 (--sdcard)
+_pds040_sdcard_v1_0 = sdcard_pmod_io("P1")
+
 connectors_v1_0 = [
-    ("P1", "P2 R2 R1 T1 P3 P4 N5 P5"), # check sequence! currently in pmod-* order
+    # J3 (right-angle socket), Digilent order (pins 1 2 3 4 7 8 9 10, see VintageBusFPGA_Common/pmods.py):
+    # odd pads (row farther from the body: the upper row) 11/9/7/5 are Digilent 1-4, even pads
+    # 12/10/8/6 are 7-10 (nets PMOD-1112-/910-/78-/56-, PMOD-1112+/910+/78+/56+, through JCD1
+    # pins 40/44/48/52, 38/42/46/50). Matches the user_led 0..7 above with PMOD-LEDS.SIMPLE.
+    ("P1", "N5 P3 R1 P2 P5 P4 T1 R2"),
     ]
 
 # Platform -----------------------------------------------------------------------------------------
