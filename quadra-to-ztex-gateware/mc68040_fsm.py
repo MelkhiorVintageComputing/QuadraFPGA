@@ -7,7 +7,7 @@ import litex
 from litex.soc.interconnect import wishbone
 
 class MC68040_FSM(Module):
-    def __init__(self, soc, wb_read, wb_write, dram_native_r, dram_native_w, cd_cpu="cpu", trace_inst_fifo = None):
+    def __init__(self, soc, wb, dram_native, cd_cpu="cpu", trace_inst_fifo = None, use_leds = True):
 
         platform = soc.platform
 
@@ -161,67 +161,86 @@ class MC68040_FSM(Module):
             my_device_space.eq(my_slot_space | my_mem_space | my_superslot_space),
         ]
 
-        # write FIFO to speed up bus turnaround on CPU side
-        write_fifo_layout = [
-            ("adr", 32),
-            ("data", 32),
-            ("sel", 4),
-        ]
-        #self.submodules.write_fifo = ClockDomainsRenamer({"read": "sys", "write": cd_cpu})(AsyncFIFOBuffered(width=layout_len(write_fifo_layout), depth=16))
-        #write_fifo_front = self.write_fifo
-        #write_fifo_back = self.write_fifo
-        front_fifo_depth = 8
-        front_fifo_level_check = (front_fifo_depth - 4) # will be compared to 'level', "Number of unread entries", we need at least 4 free slots for a burst
-        self.submodules.write_fifo_front = write_fifo_front = ClockDomainsRenamer(cd_cpu)(SyncFIFOBuffered(width=layout_len(write_fifo_layout), depth=front_fifo_depth))
-        self.submodules.write_fifo_back  = write_fifo_back =  ClockDomainsRenamer({"read": "sys",  "write": cd_cpu})(AsyncFIFOBuffered(width=layout_len(write_fifo_layout), depth=32))
-        
-        write_fifo_back_dout = Record(write_fifo_layout)
-        self.comb += write_fifo_back_dout.raw_bits().eq(write_fifo_back.dout)
-        write_fifo_front_din = Record(write_fifo_layout)
-        self.comb += write_fifo_front.din.eq(write_fifo_front_din.raw_bits())
-
-        # back-to-back FIFO
-        self.comb += [
-            write_fifo_front.re.eq(write_fifo_back.writable),
-            write_fifo_back.we.eq(write_fifo_front.readable),
-            # The XOR with 0xFFFFFFFF here and in the FIFO output serves not logical purpose, other than it doesn't work without it!!!
-            write_fifo_back.din.eq(write_fifo_front.dout ^ Cat(Signal(32, reset = 0), Signal(32, reset = 0xFFFFFFFF), Signal(4, reset = 0))),
-        ]
-
-        
-        # and now for burst
-        write_fifo_burst_layout = [
+        # The bridge: every access the FSM accepts, single or line (burst), read or write,
+        # goes in bus order into one request FIFO (CPU -> sys), executed in order on the
+        # sys side; read answers come back through one data FIFO (sys -> CPU). The FIFOs
+        # do the clock-domain crossing, and the single queue gives the ordering (a read
+        # can't overtake an earlier posted write, whatever the path), so no status has
+        # to cross back to the CPU domain.
+        # A line (burst) is one entry: its four long words are collected first.
+        # For a single write, the data is the last long word (data[96:128]).
+        req_fifo_layout = [
             ("adr", 32),
             ("data", 128),
+            ("sel", 4),   # single accesses
+            ("we", 1),
+            ("line", 1),  # 16-byte line: DRAM through the native port, else (writes) 4 wishbone writes
         ]
-        self.submodules.write_fifo_burst  = write_fifo_burst =  ClockDomainsRenamer(cd_cpu)(SyncFIFOBuffered(width=layout_len(write_fifo_burst_layout), depth=8))
-        
-        write_fifo_burst_dout = Record(write_fifo_burst_layout)
-        self.comb += write_fifo_burst_dout.raw_bits().eq(write_fifo_burst.dout)
-        write_fifo_burst_din = Record(write_fifo_burst_layout)
-        self.comb += write_fifo_burst.din.eq(write_fifo_burst_din.raw_bits())
-        
-
-        # back-pressure from sys to cpu clock domain for RAW hazards
-        self.submodules.write_fifo_back_readable_sync = BusSynchronizer(width = 1, idomain = "sys", odomain = cd_cpu)
-        write_fifo_back_readable_in_cpu = Signal()
-        self.comb += self.write_fifo_back_readable_sync.i.eq(write_fifo_back.readable)
-        self.comb += write_fifo_back_readable_in_cpu.eq(self.write_fifo_back_readable_sync.o)
+        data_fifo_layout = [
+            ("data", 128), # line, or a single long word in data[0:32]
+        ]
+        self.submodules.req_fifo = req_fifo = ClockDomainsRenamer({"read": "sys", "write": cd_cpu})(AsyncFIFOBuffered(width=layout_len(req_fifo_layout), depth=16))
+        self.submodules.data_fifo = data_fifo = ClockDomainsRenamer({"read": cd_cpu, "write": "sys"})(AsyncFIFOBuffered(width=layout_len(data_fifo_layout), depth=4))
+        req_fifo_dout = Record(req_fifo_layout)
+        self.comb += req_fifo_dout.raw_bits().eq(req_fifo.dout)
+        req_fifo_din = Record(req_fifo_layout)
+        self.comb += req_fifo.din.eq(req_fifo_din.raw_bits())
+        data_fifo_dout = Record(data_fifo_layout)
+        self.comb += data_fifo_dout.raw_bits().eq(data_fifo.dout)
+        data_fifo_din = Record(data_fifo_layout)
+        self.comb += data_fifo.din.eq(data_fifo_din.raw_bits())
 
         self.submodules.slave_fsm = slave_fsm = ClockDomainsRenamer(cd_cpu)(FSM(reset_state="Reset"))
 
-        ### dram_native_r
-        self.comb += [
-            dram_native_r.cmd.we.eq(0),
-            dram_native_r.cmd.addr.eq(processed_ad[4:]), # assume 128 bits (16 bytes)
-        ]
-        ## dram_native_r.cmd.valid ->
-        ## dram_native_r.cmd.we ->
-        ## dram_native_r.cmd.ready <-
-        ## dram_native_r.rdata.valid <-
-        ## dram_native_r.rdata.data <-
         burst_counter = Signal(2)
         burst_buffer = Signal(128)
+
+        # line reads that go to DRAM (framebuffer in the lower half of the slot space, superslot);
+        # other line reads are answered as a single long word with TBI (no burst)
+        line_read_mem = Signal()
+        self.comb += line_read_mem.eq(my_superslot_space | (my_slot_space & ~A_i[23]))
+
+        # request FIFO inputs, from the bus only (the address & co. stay valid during the
+        # whole transfer); the FSM only strobes the FIFO
+        self.comb += [ req_fifo_din.adr.eq(processed_ad), # lines are aligned
+                       req_fifo_din.data.eq(Cat(burst_buffer[0:96], D_rev_i)), # beats 0-2 collected, last one live
+                       req_fifo_din.we.eq(~RW_i_n),
+                       req_fifo_din.line.eq((SIZ_i == 0x3) & (~RW_i_n | line_read_mem)),
+                       Case(SIZ_i, {
+                           0x0: [ # long word
+                              req_fifo_din.sel.eq(0xF),
+                           ],
+                           0x1: [ # byte
+                               Case(processed_ad[0:2], {
+                                   0x0: [
+                                       req_fifo_din.sel.eq(0x1),
+                                   ],
+                                   0x1: [
+                                       req_fifo_din.sel.eq(0x2),
+                                   ],
+                                   0x2: [
+                                       req_fifo_din.sel.eq(0x4),
+                                   ],
+                                   0x3: [
+                                       req_fifo_din.sel.eq(0x8),
+                                   ],
+                               }),
+                           ],
+                           0x2: [ # word
+                               Case(processed_ad[1:2], {
+                                   0x0: [
+                                       req_fifo_din.sel.eq(0x3),
+                                   ],
+                                   0x1: [
+                                       req_fifo_din.sel.eq(0xC),
+                                   ],
+                               }),
+                           ],
+                           0x3: [ # line
+                               req_fifo_din.sel.eq(0xF),
+                           ],
+                       }),
+        ]
 
         finishing = Signal()
         
@@ -237,7 +256,9 @@ class MC68040_FSM(Module):
                       TEA_o_n.eq(1),
                       TBI_oe.eq(finishing & ClockSignal(cd_cpu)),
                       TBI_o_n.eq(1),
-                      If(my_slot_space & ~A_i[23] & ~TS_i_n & ~RW_i_n & SIZ_i[0] & SIZ_i[1], # Burst write to FB memory
+                      # nothing of ours is outstanding: whatever is in the data FIFO is garbage, drop it
+                      data_fifo.re.eq(data_fifo.readable),
+                      If(my_device_space & ~TS_i_n & ~RW_i_n & SIZ_i[0] & SIZ_i[1], # Burst write: collect the line, then queue it
                              TA_oe.eq(1),
                              TA_o_n.eq(1),
                              TEA_oe.eq(1),
@@ -245,50 +266,26 @@ class MC68040_FSM(Module):
                              TBI_oe.eq(1),
                              TBI_o_n.eq(1),
                              NextValue(burst_counter, 0), # '040 burst are aligned
-                             #NextValue(A_latch, processed_ad),
-                             If(write_fifo_burst.writable,
-                                NextState("FBMemBurstWrite"),
-                             ).Else(
-                                NextState("DelayFBMemBurstWrite"),
-                             )
-                      ).Elif((my_superslot_space | (my_slot_space & ~A_i[23])) & ~TS_i_n & RW_i_n & SIZ_i[0] & SIZ_i[1], # Burst read to (FB) memory
-                             TA_oe.eq(1),
-                             TA_o_n.eq(1),
-                             TEA_oe.eq(1),
-                             TEA_o_n.eq(1),
-                             TBI_oe.eq(1),
-                             TBI_o_n.eq(1),
-                             NextValue(burst_counter, 0), # '040 burst are aligned
-                             #dram_native_r.cmd.we.eq(0),
-                             If(~write_fifo_back_readable_in_cpu & ~write_fifo_front.readable & ~write_fifo_burst.readable, # previous write(s) done
-                                dram_native_r.cmd.valid.eq(1),
-                                If(dram_native_r.cmd.ready, # interface available
-                                   NextState("FBMemBurstReadWait"),
-                                ).Else(
-                                    NextState("DelayFBMemBurstReadWait"),
-                                ),
-                             ).Else(
-                                 NextState("DelayFBMemBurstReadWait"),
-                             )
-                      ).Elif((my_device_space & ~TS_i_n & ~RW_i_n & SIZ_i[0] & SIZ_i[1]), # burst Write through FIFO
-                             TA_oe.eq(1),
-                             TA_o_n.eq(1),
-                             TEA_oe.eq(1),
-                             TEA_o_n.eq(1),
-                             TBI_oe.eq(1),
-                             TBI_o_n.eq(1),
-                             #NextValue(A_latch, processed_ad),
-                             NextValue(burst_counter, 0), # '040 burst are aligned
-                             If(write_fifo_front.level < front_fifo_level_check, #~write_fifo_front.readable, # FIXME # the front FIFO is empty, we have enough space ; should use level instead ?
+                             If(req_fifo.writable, # only we write to it, so the room is still there at the last beat
                                 NextState("BurstWrite"),
                              ).Else(
-                                 NextState("DelayBurstWrite"),
+                                NextState("DelayBurstWrite"),
                              )
-                      ).Elif((my_device_space & ~TS_i_n & RW_i_n), # non-burst or non-memory Read  & (~SIZ_i[0] | ~SIZ_i[1])
-                             ###
-                             #trace_inst_fifo.we.eq(1),
-                             #trace_inst_fifo.din.eq(A_i),
-                             ###
+                      ).Elif(line_read_mem & ~TS_i_n & RW_i_n & SIZ_i[0] & SIZ_i[1], # Burst read to (FB) memory
+                             TA_oe.eq(1),
+                             TA_o_n.eq(1),
+                             TEA_oe.eq(1),
+                             TEA_o_n.eq(1),
+                             TBI_oe.eq(1),
+                             TBI_o_n.eq(1),
+                             NextValue(burst_counter, 0), # '040 burst are aligned
+                             If(req_fifo.writable,
+                                req_fifo.we.eq(1),
+                                NextState("BurstReadWait"),
+                             ).Else(
+                                 NextState("DelayBurstRead"),
+                             )
+                      ).Elif((my_device_space & ~TS_i_n & RW_i_n), # non-burst or non-memory Read
                              TA_oe.eq(1),
                              TA_o_n.eq(1),
                              TEA_oe.eq(1),
@@ -296,22 +293,13 @@ class MC68040_FSM(Module):
                              TBI_oe.eq(1),
                              TBI_o_n.eq(1),
                              NextValue(burst_counter, 0),
-                             #NextValue(A_latch, processed_ad),
-                             If(~write_fifo_back_readable_in_cpu & ~write_fifo_front.readable & ~write_fifo_burst.readable, # previous write(s) done
-                                wb_read.cyc.eq(1),
-                                wb_read.stb.eq(1),
-                                wb_read.we.eq(0),
-                                wb_read.sel.eq(0xf), # always read 32-bits for cache
-                                wb_read.adr.eq(processed_ad[2:32]),
-                                NextState("Read"),
+                             If(req_fifo.writable,
+                                req_fifo.we.eq(1),
+                                NextState("ReadWaitData"),
                              ).Else( # TS_i_n is asserted for only 1 cycle, so need to remember
                                  NextState("DelayRead"),
                              ),
-                      ).Elif((my_device_space & ~TS_i_n & ~RW_i_n), # non-burst or non-memory Write & (~SIZ_i[0] | ~SIZ_i[1])
-                             ###
-                             #trace_inst_fifo.we.eq(1),
-                             #trace_inst_fifo.din.eq(A_i),
-                             ###
+                      ).Elif((my_device_space & ~TS_i_n & ~RW_i_n), # non-burst Write
                              TA_oe.eq(1),
                              TA_o_n.eq(1),
                              TEA_oe.eq(1),
@@ -330,21 +318,12 @@ class MC68040_FSM(Module):
                       TBI_oe.eq(1),
                       TBI_o_n.eq(1),
                       D_oe.eq(0),
-                      If(~write_fifo_back_readable_in_cpu & ~write_fifo_front.readable & ~write_fifo_burst.readable, # previous write(s) done
-                         wb_read.cyc.eq(1),
-                         wb_read.stb.eq(1),
-                         wb_read.we.eq(0),
-                         wb_read.sel.eq(0xf), # always read 32-bits for cache
-                         wb_read.adr.eq(processed_ad[2:32]),
-                         NextState("Read"),
+                      If(req_fifo.writable,
+                         req_fifo.we.eq(1),
+                         NextState("ReadWaitData"),
                       )
         )
-        slave_fsm.act("Read",
-                      wb_read.cyc.eq(1),
-                      wb_read.stb.eq(1),
-                      wb_read.we.eq(0),
-                      wb_read.sel.eq(0xf),
-                      wb_read.adr.eq(processed_ad[2:32]),
+        slave_fsm.act("ReadWaitData",
                       TA_oe.eq(1),
                       TA_o_n.eq(1),
                       TEA_oe.eq(1),
@@ -352,12 +331,9 @@ class MC68040_FSM(Module):
                       TBI_oe.eq(1),
                       TBI_o_n.eq(1),
                       D_oe.eq(1),
-                      D_rev_o.eq(wb_read.dat_r),
-                      If(wb_read.ack,
-                         ####
-                         #trace_inst_fifo.we.eq(1),
-                         #trace_inst_fifo.din.eq(wb_read.dat_r),
-                         ####
+                      D_rev_o.eq(data_fifo_dout.data[0:32]),
+                      If(data_fifo.readable,
+                         data_fifo.re.eq(1),
                          TA_o_n.eq(0), # ACK
                          If (SIZ_i == 0x3, # line
                              TBI_o_n.eq(0), # do not burst here
@@ -374,8 +350,8 @@ class MC68040_FSM(Module):
                       TBI_oe.eq(1),
                       TBI_o_n.eq(1),
                       D_oe.eq(0),
-                      If(write_fifo_front.writable,
-                         write_fifo_front.we.eq(1), # write
+                      If(req_fifo.writable,
+                         req_fifo.we.eq(1), # write, data live in data[96:128]
                          If(SIZ_i == 0x3,
                             TBI_o_n.eq(0), # don't burst write here
                          ),
@@ -392,8 +368,7 @@ class MC68040_FSM(Module):
                       TBI_oe.eq(1),
                       TBI_o_n.eq(1),
                       D_oe.eq(0),
-                      If(write_fifo_front.level < front_fifo_level_check, #~write_fifo_front.readable, # FIXME # the front FIFO is empty, we have enough space ; should use level instead ?
-                         #TA_o_n.eq(0), # accept first data
+                      If(req_fifo.writable,
                          NextState("BurstWrite"),
                       ),
         )
@@ -406,53 +381,19 @@ class MC68040_FSM(Module):
                       TBI_o_n.eq(1),
                       D_oe.eq(0),
                       NextValue(burst_counter, burst_counter + 1),
-                      write_fifo_front.we.eq(1), # we have space
-                      If(burst_counter == 0x3,
-                         NextValue(finishing, 1),
-                         NextState("Idle"),
-                      )
-        )
-
-        slave_fsm.act("DelayFBMemBurstWrite",
-                      TA_oe.eq(1),
-                      TA_o_n.eq(1),
-                      TEA_oe.eq(1),
-                      TEA_o_n.eq(1),
-                      TBI_oe.eq(1),
-                      TBI_o_n.eq(1),
-                      D_oe.eq(0),
-                      If(write_fifo_burst.writable,
-                         NextState("FBMemBurstWrite"),
-                      ),
-        )
-        slave_fsm.act("FBMemBurstWrite",
-                      TA_oe.eq(1),
-                      TA_o_n.eq(0), # always TA here
-                      TEA_oe.eq(1),
-                      TEA_o_n.eq(1),
-                      TBI_oe.eq(1),
-                      TBI_o_n.eq(1),
-                      D_oe.eq(0),
-                      NextValue(burst_counter, burst_counter + 1),
                       Case(burst_counter, {
                           0x0: [ NextValue(burst_buffer[ 0: 32], D_rev_i), ],
                           0x1: [ NextValue(burst_buffer[32: 64], D_rev_i), ],
                           0x2: [ NextValue(burst_buffer[64: 96], D_rev_i), ],
-                          0x3: [ ], #NextValue(burst_buffer[96:128], D_rev_i), ],
+                          0x3: [ ], # live, see req_fifo_din.data
                       }),
                       If(burst_counter == 0x3,
                          NextValue(finishing, 1),
-                         #dram_native_r.cmd.valid.eq(1),
-                         #dram_native_r.cmd.we.eq(1),
-                         #dram_native_r.wdata.data.eq(Cat(burst_buffer[ 0: 96], D_rev_i)),
-                         #dram_native_r.wdata.we.eq(2**len(dram_native_r.wdata.we)-1),
-                         #dram_native_r.wdata.valid.eq(1),
-                         write_fifo_burst.we.eq(1),
+                         req_fifo.we.eq(1),
                          NextState("Idle"),
                       )
         )
-        
-        slave_fsm.act("DelayFBMemBurstReadWait",
+        slave_fsm.act("DelayBurstRead",
                       TA_oe.eq(1),
                       TA_o_n.eq(1),
                       TEA_oe.eq(1),
@@ -460,15 +401,12 @@ class MC68040_FSM(Module):
                       TBI_oe.eq(1),
                       TBI_o_n.eq(1),
                       D_oe.eq(0),
-                      #dram_native_r.cmd.we.eq(0),
-                      If(~write_fifo_back_readable_in_cpu & ~write_fifo_front.readable & ~write_fifo_burst.readable, # previous write(s) done
-                         dram_native_r.cmd.valid.eq(1),
-                         If(dram_native_r.cmd.ready, # interface available
-                            NextState("FBMemBurstReadWait"),
-                         ),
+                      If(req_fifo.writable,
+                         req_fifo.we.eq(1),
+                         NextState("BurstReadWait"),
                       ),
         )
-        slave_fsm.act("FBMemBurstReadWait",
+        slave_fsm.act("BurstReadWait",
                       TA_oe.eq(1),
                       TA_o_n.eq(1),
                       TEA_oe.eq(1),
@@ -476,16 +414,16 @@ class MC68040_FSM(Module):
                       TBI_oe.eq(1),
                       TBI_o_n.eq(1),
                       D_oe.eq(1),
-                      dram_native_r.rdata.ready.eq(1),
-                      D_rev_o.eq(dram_native_r.rdata.data[  0: 32]),
-                      If(dram_native_r.rdata.valid,
-                         NextValue(burst_buffer, dram_native_r.rdata.data),
+                      D_rev_o.eq(data_fifo_dout.data[  0: 32]),
+                      If(data_fifo.readable,
+                         data_fifo.re.eq(1),
+                         NextValue(burst_buffer, data_fifo_dout.data),
                          TA_o_n.eq(0),
                          NextValue(burst_counter, 1), 
-                         NextState("FBMemBurstRead"),
+                         NextState("BurstRead"),
                       ),
         )
-        slave_fsm.act("FBMemBurstRead",
+        slave_fsm.act("BurstRead",
                       TA_oe.eq(1),
                       TA_o_n.eq(0),
                       TEA_oe.eq(1),
@@ -505,121 +443,125 @@ class MC68040_FSM(Module):
                          NextState("Idle"),
                       ),
         )
-        
-        # connect the write FIFO inputs
-        # The XOR with 0xFFFFFFFF here and in the FIFO transition serves not logical purpose, other than it doesn't work without it!!!
-        self.comb += [ write_fifo_front_din.data.eq(D_rev_i ^ Signal(32, reset = 0xFFFFFFFF)),
-                       write_fifo_front_din.adr.eq(processed_ad + Cat(Signal(2,reset = 0), burst_counter)),
-                       Case(SIZ_i, {
-                           0x0: [ # long word
-                              write_fifo_front_din.sel.eq(0xF),
-                           ],
-                           0x1: [ # byte
-                               Case(processed_ad[0:2], {
-                                   0x0: [
-                                       write_fifo_front_din.sel.eq(0x1),
-                                   ],
-                                   0x1: [
-                                       write_fifo_front_din.sel.eq(0x2),
-                                   ],
-                                   0x2: [
-                                       write_fifo_front_din.sel.eq(0x4),
-                                   ],
-                                   0x3: [
-                                       write_fifo_front_din.sel.eq(0x8),
-                                   ],
-                               }),
-                           ],
-                           0x2: [ # word
-                               Case(processed_ad[1:2], {
-                                   0x0: [
-                                       write_fifo_front_din.sel.eq(0x3),
-                                   ],
-                                   0x1: [
-                                       write_fifo_front_din.sel.eq(0xC),
-                                   ],
-                               }),
-                           ],
-                           0x3: [ # line
-                               write_fifo_front_din.sel.eq(0xF),
-                           ],
-                       }),
-        ]
-        # deal with emptying the Write FIFO to the write WB
-        self.comb += [ wb_write.cyc.eq(write_fifo_back.readable),
-                       wb_write.stb.eq(write_fifo_back.readable),
-                       wb_write.we.eq(1),
-                       wb_write.adr.eq(write_fifo_back_dout.adr[2:32]),
-                       wb_write.dat_w.eq(write_fifo_back_dout.data),
-                       wb_write.sel.eq(write_fifo_back_dout.sel),
-                       write_fifo_back.re.eq(wb_write.ack),
-        ]
 
-        ## BURST
-        self.submodules.burst_write_fsm = burst_write_fsm = ClockDomainsRenamer(cd_cpu)(FSM(reset_state="Reset"))
-        # connect the burst FIFO input
+        # sys side: execute the requests strictly in order
+        #  - single: wishbone (read answer in data[0:32])
+        #  - line in DRAM (main_ram, 0x8xxxxxxx): one 128-bit native access
+        #  - line elsewhere (writes only): four wishbone writes
+        self.submodules.exec_fsm = exec_fsm = FSM(reset_state="Idle") # sys
+        req_mem = Signal()
+        self.comb += req_mem.eq(req_fifo_dout.adr[28:32] == 0x8)
+        line_ctr = Signal(2)
         self.comb += [
-            write_fifo_burst_din.adr.eq(processed_ad),
-            write_fifo_burst_din.data.eq(Cat(burst_buffer[0:96], D_rev_i)),
+            dram_native.cmd.we.eq(req_fifo_dout.we),
+            dram_native.cmd.addr.eq(req_fifo_dout.adr[4:]), # 128 bits (16 bytes)
+            dram_native.wdata.data.eq(req_fifo_dout.data),
+            dram_native.wdata.we.eq(2**len(dram_native.wdata.we)-1),
         ]
-        # connect the memory port to the FIFO output
-        self.comb += [
-            dram_native_w.cmd.we.eq(1),
-            dram_native_w.cmd.addr.eq(write_fifo_burst_dout.adr[4:]),
-            dram_native_w.wdata.data.eq(write_fifo_burst_dout.data),
-            dram_native_w.wdata.we.eq(2**len(dram_native_w.wdata.we)-1),
-        ]
-        # FIFO to mem port ctrl
-        burst_write_fsm.act("Reset",
-                            NextState("Idle")
+        exec_fsm.act("Idle",
+                     If(req_fifo.readable,
+                        If(req_fifo_dout.line & req_mem,
+                           NextState("NativeCmd"),
+                        ).Elif(req_fifo_dout.line & req_fifo_dout.we,
+                           NextValue(line_ctr, 0),
+                           NextState("WbLine"),
+                        ).Else(
+                           NextState("WbSingle"),
+                        ),
+                     ),
         )
-        burst_write_fsm.act("Idle",
-                            If(write_fifo_burst.readable,
-                               dram_native_w.cmd.valid.eq(1),
-                               If(dram_native_w.cmd.ready,
-                                  NextState("Data"),
-                               ),
-                            ),
+        exec_fsm.act("WbSingle",
+                     # a read is only issued when there's room for its answer
+                     wb.cyc.eq(req_fifo_dout.we | data_fifo.writable),
+                     wb.stb.eq(req_fifo_dout.we | data_fifo.writable),
+                     wb.we.eq(req_fifo_dout.we),
+                     wb.adr.eq(req_fifo_dout.adr[2:32]),
+                     wb.dat_w.eq(req_fifo_dout.data[96:128]),
+                     wb.sel.eq(req_fifo_dout.sel),
+                     If(wb.ack,
+                        req_fifo.re.eq(1),
+                        data_fifo.we.eq(~req_fifo_dout.we),
+                        data_fifo_din.data.eq(wb.dat_r),
+                        NextState("Idle"),
+                     ),
         )
-        burst_write_fsm.act("Data",
-                            dram_native_w.wdata.valid.eq(1),
-                            If(dram_native_w.wdata.ready,
-                               write_fifo_burst.re.eq(1),
-                               NextState("Idle"),
-                            ),
+        exec_fsm.act("WbLine",
+                     wb.cyc.eq(1),
+                     wb.stb.eq(1),
+                     wb.we.eq(1),
+                     wb.adr.eq(Cat(line_ctr, req_fifo_dout.adr[4:32])),
+                     Case(line_ctr, {
+                         0x0: wb.dat_w.eq(req_fifo_dout.data[  0: 32]),
+                         0x1: wb.dat_w.eq(req_fifo_dout.data[ 32: 64]),
+                         0x2: wb.dat_w.eq(req_fifo_dout.data[ 64: 96]),
+                         0x3: wb.dat_w.eq(req_fifo_dout.data[ 96:128]),
+                     }),
+                     wb.sel.eq(0xF),
+                     If(wb.ack,
+                        NextValue(line_ctr, line_ctr + 1),
+                        If(line_ctr == 0x3,
+                           req_fifo.re.eq(1),
+                           NextState("Idle"),
+                        ),
+                     ),
         )
-        
-        
-
+        exec_fsm.act("NativeCmd",
+                     dram_native.cmd.valid.eq(1),
+                     If(dram_native.cmd.ready,
+                        If(req_fifo_dout.we,
+                           NextState("NativeWData"),
+                        ).Else(
+                           NextState("NativeRData"),
+                        ),
+                     ),
+        )
+        exec_fsm.act("NativeWData",
+                     dram_native.wdata.valid.eq(1),
+                     If(dram_native.wdata.ready,
+                        req_fifo.re.eq(1),
+                        NextState("Idle"),
+                     ),
+        )
+        exec_fsm.act("NativeRData",
+                     dram_native.rdata.ready.eq(data_fifo.writable),
+                     If(dram_native.rdata.valid & data_fifo.writable,
+                        data_fifo.we.eq(1),
+                        data_fifo_din.data.eq(dram_native.rdata.data),
+                        req_fifo.re.eq(1),
+                        NextState("Idle"),
+                     ),
+        )
 
         ############## DEBUG DEBUG DEBUG
 
-        led0 = platform.request("user_led", 0)
-        led1 = platform.request("user_led", 1)
-        led2 = platform.request("user_led", 2)
-        led3 = platform.request("user_led", 3)
-        led4 = platform.request("user_led", 4)
-        led5 = platform.request("user_led", 5)
-        led6 = platform.request("user_led", 6)
-        led7 = platform.request("user_led", 7)
+        # busy LED on the PMod (the PMod may be used by something else, e.g. --sdcard)
+        if (use_leds):
+            led0 = platform.request("user_led", 0)
+            led1 = platform.request("user_led", 1)
+            led2 = platform.request("user_led", 2)
+            led3 = platform.request("user_led", 3)
+            led4 = platform.request("user_led", 4)
+            led5 = platform.request("user_led", 5)
+            led6 = platform.request("user_led", 6)
+            led7 = platform.request("user_led", 7)
         
-        self.comb += [
-            led0.eq(~slave_fsm.ongoing("Idle")),
-            led1.eq(0),
-            led2.eq(0),
-            led3.eq(0),
-            led4.eq(0),
-            led5.eq(0),
-            led6.eq(0),
-            led7.eq(0),
-            #led1.eq(slave_fsm.ongoing("DelayRead")),
-            #led2.eq(slave_fsm.ongoing("Read")),
-            #led3.eq(slave_fsm.ongoing("DelayWrite")),
-            #led4.eq(slave_fsm.ongoing("DelayBurstWrite")),
-            #led5.eq(slave_fsm.ongoing("BurstWrite")),
-            #led6.eq(slave_fsm.ongoing("DelayFBMemBurstWrite") | slave_fsm.ongoing("FBMemBurstWrite")),
-            #led7.eq(slave_fsm.ongoing("DelayFBMemBurstReadWait") | slave_fsm.ongoing("FBMemBurstReadWait") | slave_fsm.ongoing("FBMemBurstRead")),
-        ]
+            self.comb += [
+                led0.eq(~slave_fsm.ongoing("Idle")),
+                led1.eq(0),
+                led2.eq(0),
+                led3.eq(0),
+                led4.eq(0),
+                led5.eq(0),
+                led6.eq(0),
+                led7.eq(0),
+                #led1.eq(slave_fsm.ongoing("DelayRead")),
+                #led2.eq(slave_fsm.ongoing("Read")),
+                #led3.eq(slave_fsm.ongoing("DelayWrite")),
+                #led4.eq(slave_fsm.ongoing("DelayBurstWrite")),
+                #led5.eq(slave_fsm.ongoing("BurstWrite")),
+                #led6.eq(slave_fsm.ongoing("DelayFBMemBurstWrite") | slave_fsm.ongoing("FBMemBurstWrite")),
+                #led7.eq(slave_fsm.ongoing("DelayFBMemBurstReadWait") | slave_fsm.ongoing("FBMemBurstReadWait") | slave_fsm.ongoing("FBMemBurstRead")),
+            ]
 
         # cycle time logic analyzer
         if (False):
@@ -677,7 +619,7 @@ class MC68040_FSM(Module):
         if (False and (trace_inst_fifo != None)):
             self.comb += [
                 trace_inst_fifo.din.eq(Cat(A_i[24:32], A_i[16:24], A_i[8:16], A_i[0:8])),
-                trace_inst_fifo.we.eq(dram_native_r.rdata.valid),
+                trace_inst_fifo.we.eq(dram_native.rdata.valid),
             ]
         
         if (False and (trace_inst_fifo != None)):
